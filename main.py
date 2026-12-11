@@ -6,6 +6,7 @@ import asyncio
 import base64
 import io
 import os
+import re
 import shutil
 import stat
 import tempfile
@@ -13,6 +14,7 @@ import time
 import uuid
 import zipfile
 from collections import OrderedDict
+from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Optional
 
@@ -21,6 +23,8 @@ from docker.types import LogConfig
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
+
+import bridge
 
 # ---------------------------------------------------------------- настройки
 RUN_MEMORY = "256m"          # лимит памяти для запуска пользовательского кода
@@ -36,6 +40,8 @@ MAX_UPLOAD_BYTES = 50 * 2**20    # всего загружаемых файло�
 MAX_EXTRACTED = 150 * 2**20      # лимит после распаковки ZIP (больше - отмена)
 MAX_FILES = 2000                 # максимум файлов в одном запуске
 MAX_STAGED_BYTES = 1024 * 2**20  # сколько файлов одновременно ждёт в очереди на диске
+TEST_START_GRACE = 3.0           # запас на старт контейнера при прогоне тестов (сек)
+TEST_MAX_OUTPUT = 4 * 2**20      # вывод одного теста (стресс-тест печатает ~1 МБ)
 WORK_ROOT = Path(os.getenv("SANDBOX_DIR", tempfile.gettempdir())) / "sandbox_jobs"
 
 # ---------------------------------------------------------------- языки
@@ -91,7 +97,21 @@ def _ensure_image(image):
         client().images.pull(image)
 
 
-def _exec(image, cmd, workdir, memory, timeout, pids, tmpfs, mode="rw"):
+def _run_time(c, fallback):
+    """Время работы процесса внутри контейнера (без накладных расходов на запуск Docker)."""
+    def ts(v):
+        v = v.replace("Z", "+00:00")
+        v = re.sub(r"\.(\d+)", lambda m: "." + m.group(1)[:6].ljust(6, "0"), v)
+        return datetime.fromisoformat(v)
+    try:
+        st = c.attrs["State"]
+        return max((ts(st["FinishedAt"]) - ts(st["StartedAt"])).total_seconds(), 0.0)
+    except Exception:
+        return fallback
+
+
+def _exec(image, cmd, workdir, memory, timeout, pids, tmpfs, mode="rw",
+          max_output=MAX_OUTPUT, log_size="1m"):
     """Запускает один контейнер и возвращает результат. Контейнер всегда удаляется."""
     _ensure_image(image)
     c = client().containers.create(
@@ -110,7 +130,7 @@ def _exec(image, cmd, workdir, memory, timeout, pids, tmpfs, mode="rw"):
         security_opt=["no-new-privileges"],
         read_only=True,
         tmpfs={"/tmp": tmpfs},
-        log_config=LogConfig(type="json-file", config={"max-size": "1m", "max-file": "1"}),
+        log_config=LogConfig(type="json-file", config={"max-size": log_size, "max-file": "1"}),
     )
     started = time.monotonic()
     timed_out = False
@@ -132,10 +152,11 @@ def _exec(image, cmd, workdir, memory, timeout, pids, tmpfs, mode="rw"):
         err = c.logs(stdout=False, stderr=True)
         return dict(
             exit_code=exit_code, timed_out=timed_out, oom=oom,
-            stdout=out[:MAX_OUTPUT].decode(errors="replace"),
-            stderr=err[:MAX_OUTPUT].decode(errors="replace"),
-            truncated=len(out) > MAX_OUTPUT or len(err) > MAX_OUTPUT,
+            stdout=out[:max_output].decode(errors="replace"),
+            stderr=err[:max_output].decode(errors="replace"),
+            truncated=len(out) > max_output or len(err) > max_output,
             time=round(elapsed, 3),
+            run_time=_run_time(c, elapsed),
         )
     finally:
         try:
@@ -144,9 +165,42 @@ def _exec(image, cmd, workdir, memory, timeout, pids, tmpfs, mode="rw"):
             pass
 
 
+def _with_stdin(argv):
+    """Запуск с вводом из файла /work/.stdin (одинаково работает во всех образах)."""
+    return ["sh", "-c", 'exec "$@" < /work/.stdin', "sh", *argv]
+
+
+def _run_tests(job: dict, lang: dict, workdir: Path, built: bool):
+    """Прогон набора тестов задачи (judge/) в Docker. Результат кладётся в job["tests"]["report"]."""
+    tests = job["tests"]
+    tests["state"] = "running"
+    try:
+        if not built:
+            msg = (job["stderr"] or "compilation failed").strip()
+            tests["report"] = bridge.error_report(tests["task"], "CE: " + msg[:2000], job["language"])
+        else:
+            def exec_fn(argv, memory_mb, timeout_s):
+                return _exec(lang["image"], _with_stdin(argv), str(workdir), f"{int(memory_mb)}m",
+                             timeout_s + TEST_START_GRACE, pids=128, tmpfs="size=16m", mode="ro",
+                             max_output=TEST_MAX_OUTPUT, log_size="16m")
+
+            def write_stdin(text):
+                (workdir / ".stdin").write_text(text, encoding="utf-8")
+
+            tests["report"] = bridge.run_task(tests["task"], job["language"], lang["run"],
+                                              exec_fn, write_stdin)
+    except Exception as e:
+        tests["report"] = {"test_name": tests["task"], "status": "FAIL", "passed_tests": 0,
+                           "total_tests": 0, "avg_time_ms": 0, "max_time_ms": 0, "peak_memory_mb": 0,
+                           "error": f"internal error: {type(e).__name__}: {e}", "language": job["language"]}
+    finally:
+        tests["state"] = "finished"
+
+
 def _run_job(job: dict):
     lang = LANGUAGES[job["language"]]
     workdir = Path(job["_dir"])
+    built = False
     try:
         # 1) компиляция (отдельный контейнер с большим лимитом памяти)
         if "compile" in lang:
@@ -157,9 +211,10 @@ def _run_job(job: dict):
                            stdout=r["stdout"], stderr=r["stderr"] or "compilation timeout",
                            time=r["time"], truncated=r["truncated"])
                 return
+        built = True
 
-        # 2) запуск с лимитом 256 МБ
-        r = _exec(lang["image"], lang["run"], str(workdir),
+        # 2) обычный запуск с лимитом 256 МБ (ввод берётся из поля stdin)
+        r = _exec(lang["image"], _with_stdin(lang["run"]), str(workdir),
                   RUN_MEMORY, RUN_TIMEOUT, pids=128, tmpfs="size=16m", mode="ro")
         if r["timed_out"]:
             status = "timeout"
@@ -174,8 +229,12 @@ def _run_job(job: dict):
     except Exception as e:           # сбой самой песочницы, но не бэкенда
         job.update(status="internal_error", stderr=f"{type(e).__name__}: {e}")
     finally:
-        shutil.rmtree(workdir, ignore_errors=True)
-        job["state"] = "finished"
+        job["state"] = "finished"    # результат обычного запуска готов, тесты могут ещё идти
+        try:
+            if job["tests"] is not None:
+                _run_tests(job, lang, workdir, built)
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
 
 
 async def _process(job: dict):
@@ -272,6 +331,7 @@ def _stage(job_id: str, req: "RunRequest"):
                 target.write_bytes(raw)
         # код из редактора записывается последним и имеет приоритет над одноимённым файлом
         (root / LANGUAGES[req.language]["file"]).write_text(req.code, encoding="utf-8")
+        (root / ".stdin").write_text(req.stdin, encoding="utf-8")
         for dirpath, _dirs, names in os.walk(root):   # контейнер работает под uid 1000
             os.chmod(dirpath, 0o777)
             for n in names:
@@ -291,11 +351,18 @@ class RunRequest(BaseModel):
     language: str = Field(examples=["python"])
     code: str = Field(max_length=MAX_CODE_CHARS)
     files: list[FileIn] = Field(default_factory=list, max_length=MAX_FILES)
+    stdin: str = Field(default="", max_length=100_000)   # ввод для обычного запуска
+    task: Optional[str] = None                            # задача из judge/tasks (или без проверки)
 
 
 @app.get("/languages")
 def languages():
     return sorted(LANGUAGES)
+
+
+@app.get("/tasks")
+def tasks():
+    return bridge.list_tasks()
 
 
 @app.get("/health")
@@ -313,7 +380,10 @@ async def submit(req: RunRequest):
         raise HTTPException(400, f"unsupported language, choose from: {sorted(LANGUAGES)}")
     if not req.code.strip():
         raise HTTPException(400, "empty code")
-    unfinished = [j for j in _jobs.values() if j["state"] != "finished"]
+    if req.task and req.task not in bridge.list_tasks():
+        raise HTTPException(400, f"unknown task, choose from: {bridge.list_tasks()}")
+    unfinished = [j for j in _jobs.values()
+                  if j["state"] != "finished" or (j["tests"] and j["tests"]["state"] != "finished")]
     if len(unfinished) >= MAX_QUEUE or sum(j["_bytes"] for j in unfinished) > MAX_STAGED_BYTES:
         raise HTTPException(429, "queue is full, try later")
 
@@ -327,7 +397,9 @@ async def submit(req: RunRequest):
 
     job = {"id": job_id, "state": "queued", "language": req.language,
            "status": None, "exit_code": None, "stdout": "", "stderr": "",
-           "time": None, "truncated": False, "_dir": str(workdir), "_bytes": size}
+           "time": None, "truncated": False,
+           "tests": {"task": req.task, "state": "pending", "report": None} if req.task else None,
+           "_dir": str(workdir), "_bytes": size}
     _jobs[job_id] = job
     while len(_jobs) > MAX_JOBS_STORED:   # не копим историю бесконечно
         _jobs.popitem(last=False)
