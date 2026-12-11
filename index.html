@@ -56,7 +56,7 @@
   header p { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
 
   main {
-    flex: none; height: max(440px, calc(100vh - 100px));
+    flex: none; height: max(520px, calc(100vh - 100px));
     display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr);
     gap: 16px; padding: 12px 24px 24px;
   }
@@ -65,6 +65,7 @@
     .lower { margin: 0 12px 20px; grid-template-columns: 1fr; }
     .hrow { grid-template-columns: 64px minmax(0, 1fr) auto; }
     .hlang { display: none; }
+    .editor { min-height: 260px; }
     header { padding: 14px 12px 0; }
   }
   section {
@@ -93,7 +94,7 @@
   button:disabled { opacity: .55; cursor: progress; }
   :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
-  .editor { position: relative; flex: 1; min-height: 260px; background: var(--code-bg);
+  .editor { position: relative; flex: 1; min-height: 160px; background: var(--code-bg);
             border-radius: 0 0 8px 8px; overflow: hidden; }
   #hl, #code {
     position: absolute; inset: 0; margin: 0; width: 100%; height: 100%; border: 0; border-radius: 0;
@@ -127,11 +128,12 @@
   #tbody summary { cursor: pointer; margin-top: 10px; font-size: 13px; color: var(--muted); }
   .trow { display: flex; justify-content: space-between; gap: 12px; padding: 3px 0; font-size: 14px; }
   .trow span:first-child { color: var(--muted); }
-  .stdin { border-top: 1px solid var(--line); }
-  .stdin summary { padding: 8px 12px; cursor: pointer; font-size: 13px; color: var(--muted); }
-  .stdin textarea { display: block; width: 100%; height: 84px; resize: vertical; border: 0;
-                    border-top: 1px solid var(--line); padding: 8px 12px; background: var(--code-bg);
-                    color: var(--ink); font: 13px/1.5 var(--mono); }
+  .stdin { flex: none; border-top: 1px solid var(--line); }
+  .stdin-head { display: flex; align-items: baseline; gap: 10px; padding: 7px 12px 0; flex-wrap: wrap; }
+  .stdin-head label { font-size: 13px; font-weight: 600; color: var(--ink); }
+  .stdin textarea { display: block; width: 100%; height: 76px; resize: none; border: 0;
+                    padding: 6px 12px 8px; background: transparent; color: var(--ink);
+                    font: 13px/1.5 var(--mono); }
   .hist-head { display: flex; align-items: center; justify-content: space-between;
                padding: 10px 12px; border-bottom: 1px solid var(--line); }
   .hist-head h2 { margin: 0; font-size: 14px; font-weight: 600; }
@@ -204,11 +206,14 @@
       <textarea id="code" wrap="off" spellcheck="false" autocapitalize="off" autocomplete="off"
                 aria-label="Код программы" placeholder="Напишите код здесь или перетащите файл"></textarea>
     </div>
-    <details class="stdin">
-      <summary>Входные данные (stdin) для обычного запуска</summary>
+    <div class="stdin">
+      <div class="stdin-head">
+        <label for="stdin">Входные данные (stdin)</label>
+        <span class="hint">что программа читает с клавиатуры: input(), cin, Scanner…</span>
+      </div>
       <textarea id="stdin" spellcheck="false" aria-label="Входные данные"
                 placeholder="Например:&#10;5&#10;3 1 2 5 4"></textarea>
-    </details>
+    </div>
   </section>
 
   <section aria-label="Результат">
